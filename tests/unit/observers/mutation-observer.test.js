@@ -226,4 +226,272 @@ describe('MutationObserver', () => {
     expect(mockOnVideoFound[0].video).toBe(videoElement);
     expect(mockOnVideoFound[0].parent).toBe(videoElement.parentNode);
   });
+  it('disconnects observers attached to shadow roots during stop()', () => {
+    const mockConfig = { settings: {} };
+    const observer = new window.VSC.VideoMutationObserver(
+      mockConfig,
+      () => {},
+      () => {}
+    );
+
+    const host = document.createElement('div');
+    const shadowRoot = host.attachShadow({ mode: 'open' });
+    const disconnectSpy = vi.spyOn(MutationObserver.prototype, 'disconnect');
+
+    try {
+      observer.observeShadowRoot(shadowRoot);
+      observer.stop();
+
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(observer.shadowObserver).toBe(null);
+    } finally {
+      disconnectSpy.mockRestore();
+    }
+  });
+
+  describe('after stop()', () => {
+    // An observer hands each batch to requestIdleCallback. Holding those
+    // callbacks reproduces the window in which stop() can land between a
+    // batch being delivered and being processed (#1664).
+    function holdIdleCallbacks() {
+      const queued = [];
+      vi.stubGlobal('requestIdleCallback', (callback) => queued.push(callback));
+      return {
+        queued,
+        drain: () => queued.splice(0).forEach((callback) => callback()),
+      };
+    }
+
+    const delivered = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('drops a document batch that was delivered before it and processed after', async () => {
+      const onVideoFound = vi.fn();
+      const observer = new window.VSC.VideoMutationObserver(
+        { settings: {} },
+        onVideoFound,
+        () => {}
+      );
+      const idle = holdIdleCallbacks();
+      const host = document.createElement('div');
+      host.attachShadow({ mode: 'open' }).appendChild(document.createElement('video'));
+      const observe = vi.spyOn(MutationObserver.prototype, 'observe');
+
+      try {
+        observer.start(document);
+        document.body.appendChild(host);
+        await delivered();
+        expect(idle.queued).toHaveLength(1);
+
+        observer.stop();
+        const registrationsAtStop = observe.mock.calls.length;
+        idle.drain();
+
+        expect(observer.shadowObserver).toBe(null);
+        expect(observer.watchedShadowRoots.has(host.shadowRoot)).toBe(false);
+        expect(observe.mock.calls.length).toBe(registrationsAtStop);
+        expect(onVideoFound).not.toHaveBeenCalled();
+      } finally {
+        observe.mockRestore();
+        host.remove();
+      }
+    });
+
+    it('drops a shadow-root batch the same way', async () => {
+      const onVideoFound = vi.fn();
+      const observer = new window.VSC.VideoMutationObserver(
+        { settings: {} },
+        onVideoFound,
+        () => {}
+      );
+      const idle = holdIdleCallbacks();
+      const host = document.createElement('div');
+      const shadowRoot = host.attachShadow({ mode: 'open' });
+      document.body.appendChild(host);
+
+      try {
+        observer.observeShadowRoot(shadowRoot);
+        shadowRoot.appendChild(document.createElement('video'));
+        await delivered();
+        expect(idle.queued).toHaveLength(1);
+
+        observer.stop();
+        idle.drain();
+
+        expect(onVideoFound).not.toHaveBeenCalled();
+        expect(observer.shadowObserver).toBe(null);
+      } finally {
+        host.remove();
+      }
+    });
+
+    it('refuses to watch a shadow root or await a definition when asked directly', () => {
+      const observer = new window.VSC.VideoMutationObserver(
+        { settings: {} },
+        () => {},
+        () => {}
+      );
+      const whenDefined = vi.spyOn(customElements, 'whenDefined');
+
+      try {
+        observer.stop();
+        observer.observeShadowRoot(document.createElement('div').attachShadow({ mode: 'open' }));
+        observer.awaitDefinition(document.createElement('vsctest-after-stop'));
+
+        expect(observer.shadowObserver).toBe(null);
+        expect(observer.awaitedDefinitions.size).toBe(0);
+        expect(whenDefined).not.toHaveBeenCalled();
+      } finally {
+        whenDefined.mockRestore();
+      }
+    });
+  });
+
+  it('watches every shadow root through one shared observer, once each', () => {
+    const observer = new window.VSC.VideoMutationObserver(
+      { settings: {} },
+      () => {},
+      () => {}
+    );
+    const rootA = document.createElement('div').attachShadow({ mode: 'open' });
+    const rootB = document.createElement('div').attachShadow({ mode: 'open' });
+    const observeSpy = vi.spyOn(MutationObserver.prototype, 'observe');
+
+    try {
+      observer.observeShadowRoot(rootA);
+      observer.observeShadowRoot(rootB);
+      observer.observeShadowRoot(rootA);
+
+      expect(observeSpy).toHaveBeenCalledTimes(2);
+      expect(observeSpy.mock.contexts[0]).toBe(observeSpy.mock.contexts[1]);
+    } finally {
+      observeSpy.mockRestore();
+      observer.stop();
+    }
+  });
+
+  it('asks for a deep scan when the page replaces its <html>, without walking it inline', () => {
+    const onVideoFound = vi.fn();
+    const onRescanNeeded = vi.fn();
+    const observer = new window.VSC.VideoMutationObserver(
+      { settings: {} },
+      onVideoFound,
+      () => {},
+      null,
+      onRescanNeeded
+    );
+
+    // A replacement root that arrives fully built, the way React 18 inserts
+    // one after a failed whole-document hydration.
+    const replacementRoot = document.createElement('html');
+    const replacementBody = document.createElement('body');
+    replacementBody.appendChild(document.createElement('video'));
+    replacementRoot.appendChild(replacementBody);
+    const documentElement = vi
+      .spyOn(document, 'documentElement', 'get')
+      .mockReturnValue(replacementRoot);
+
+    try {
+      observer.processChildListMutation({
+        type: 'childList',
+        addedNodes: [replacementRoot],
+        removedNodes: [],
+        target: document,
+      });
+
+      expect(onRescanNeeded).toHaveBeenCalledTimes(1);
+      // The sliced deep scan owns the walk; nothing is attached from here.
+      expect(onVideoFound).not.toHaveBeenCalled();
+    } finally {
+      documentElement.mockRestore();
+    }
+  });
+
+  describe('custom elements without a definition', () => {
+    let tagCounter = 0;
+    const uniqueTag = () => `vsctest-late-${Date.now()}-${(tagCounter += 1)}`;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    function createObserver(onDefinition) {
+      return new window.VSC.VideoMutationObserver(
+        { settings: {} },
+        () => {},
+        () => {},
+        null,
+        onDefinition
+      );
+    }
+
+    it('reports once when a name seen on several elements is defined', async () => {
+      const onDefinition = vi.fn();
+      const observer = createObserver(onDefinition);
+      const tag = uniqueTag();
+      document.body.append(document.createElement(tag), document.createElement(tag));
+
+      try {
+        // The mutation walk is one of the two places undefined elements are met.
+        observer.processChildListMutation({
+          type: 'childList',
+          addedNodes: [...document.querySelectorAll(tag)],
+          removedNodes: [],
+          target: document.body,
+        });
+        await settle();
+        expect(onDefinition).not.toHaveBeenCalled();
+
+        customElements.define(tag, class extends HTMLElement {});
+        await settle();
+
+        expect(onDefinition).toHaveBeenCalledTimes(1);
+      } finally {
+        document.querySelectorAll(tag).forEach((element) => element.remove());
+      }
+    });
+
+    it('ignores defined elements, ordinary tags and its own controller host', () => {
+      const observer = createObserver(() => {});
+      const whenDefined = vi.spyOn(customElements, 'whenDefined');
+      const defined = uniqueTag();
+      customElements.define(defined, class extends HTMLElement {});
+
+      try {
+        observer.awaitDefinition(document.createElement(defined));
+        observer.awaitDefinition(document.createElement('div'));
+        observer.awaitDefinition(document.createElement('vsc-controller'));
+
+        expect(whenDefined).not.toHaveBeenCalled();
+        expect(observer.awaitedDefinitions.size).toBe(0);
+      } finally {
+        whenDefined.mockRestore();
+      }
+    });
+
+    it('holds names, not elements, and stays quiet after stop()', async () => {
+      const onDefinition = vi.fn();
+      const observer = createObserver(onDefinition);
+      const tag = uniqueTag();
+
+      observer.awaitDefinition(document.createElement(tag));
+      expect([...observer.awaitedDefinitions]).toEqual([tag]);
+
+      observer.stop();
+      customElements.define(tag, class extends HTMLElement {});
+      await settle();
+
+      expect(onDefinition).not.toHaveBeenCalled();
+    });
+
+    it('tolerates hyphenated names that can never be custom elements', async () => {
+      const onDefinition = vi.fn();
+      const observer = createObserver(onDefinition);
+
+      observer.awaitDefinition(document.createElement('font-face'));
+      await settle();
+
+      expect(onDefinition).not.toHaveBeenCalled();
+    });
+  });
 });

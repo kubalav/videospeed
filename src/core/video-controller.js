@@ -95,6 +95,14 @@ class VideoController {
       return;
     }
 
+    // Mark the (re)initialization moment before deciding whether to write:
+    // sites commonly answer this phase with their own playbackRate = 1.0,
+    // which must not read as a user's menu choice even when no restore was
+    // needed (classifier MEDIA_INIT_GRACE_MS).
+    if (eventType === 'initializeSpeed' || eventType === 'loadedmetadata') {
+      this.arbitration.classifier?.observeMediaInit(this.video, performance.now());
+    }
+
     const targetSpeed = this.arbitration.lifecycleTarget(this.video);
     if (targetSpeed === null) {
       window.VSC.logger.debug(
@@ -249,11 +257,14 @@ class VideoController {
       this.applyLifecycleSpeed(event.type);
     };
 
-    // Bind event handlers
+    // Bind event handlers. Seek evidence is recorded before the readyState
+    // restore guard so initialization-time seeks can explain a 1.0 reset.
     this.handlePlay = mediaEventAction.bind(this);
-    // Don't restore speed on seeked if the video hasn't loaded data yet —
-    // the player may still be initializing.
+    this.handleSeekEvidence = (event) => {
+      this.arbitration.classifier?.observeSeek(this.video, event.timeStamp);
+    };
     this.handleSeek = (event) => {
+      this.handleSeekEvidence(event);
       if (event.target.readyState < 2) {
         return;
       }
@@ -264,16 +275,26 @@ class VideoController {
     this.handleDurationChange = () => this.updateRemainingTime();
     this.handleRateUpdate = () => this.updateRemainingTime();
 
-    // Add essential event listeners for speed restoration and remaining-time updates
+    this.handleMediaInit = (event) => {
+      this.arbitration.clearEchoTransaction(this.video);
+      this.arbitration.classifier?.observeMediaInit(this.video, event.timeStamp);
+    };
+
+    // `seeking` covers resets during an active seek; `seeked` refreshes the
+    // evidence window after slow seeks while retaining its lifecycle restore.
+    // `loadstart` marks a resource boundary on a reused element; ordinary MSE
+    // representation switches need not emit it.
     this.video.addEventListener('play', this.handlePlay);
+    this.video.addEventListener('seeking', this.handleSeekEvidence);
     this.video.addEventListener('seeked', this.handleSeek);
     this.video.addEventListener('timeupdate', this.handleTimeUpdate);
     this.video.addEventListener('durationchange', this.handleDurationChange);
     this.video.addEventListener('ratechange', this.handleRateUpdate);
+    this.video.addEventListener('loadstart', this.handleMediaInit);
     this.updateRemainingTime();
 
     window.VSC.logger.debug(
-      'Added essential media event handlers: play, seeked, timeupdate, durationchange, ratechange'
+      'Added media event handlers: play, seeking, seeked, loadstart, timeupdate, durationchange, ratechange'
     );
   }
 
@@ -325,9 +346,19 @@ class VideoController {
     // Remove event listeners
     if (this.handlePlay) {
       this.video.removeEventListener('play', this.handlePlay);
+      this.handlePlay = null;
     }
     if (this.handleSeek) {
       this.video.removeEventListener('seeked', this.handleSeek);
+      this.handleSeek = null;
+    }
+    if (this.handleSeekEvidence) {
+      this.video.removeEventListener('seeking', this.handleSeekEvidence);
+      this.handleSeekEvidence = null;
+    }
+    if (this.handleMediaInit) {
+      this.video.removeEventListener('loadstart', this.handleMediaInit);
+      this.handleMediaInit = null;
     }
     if (this.handleTimeUpdate) {
       this.video.removeEventListener('timeupdate', this.handleTimeUpdate);

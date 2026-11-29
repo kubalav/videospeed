@@ -21,10 +21,6 @@ export async function loadCoreModules() {
 
   await import('../../src/utils/event-manager.js');
 
-  // Site pattern matching — must come before settings.js (mirrors inject-entry.js).
-  // The module self-registers on window.VSC.matchSiteRule.
-  await import('../../src/utils/site-pattern.js');
-
   // Storage and settings
   await import('../../src/core/storage-manager.js');
   await import('../../src/core/settings.js');
@@ -41,6 +37,7 @@ export async function loadCoreModules() {
   await import('../../src/site-handlers/apple-handler.js');
   await import('../../src/site-handlers/dailymotion-handler.js');
   await import('../../src/site-handlers/dennikn-handler.js');
+  await import('../../src/site-handlers/instagram-handler.js');
   await import('../../src/site-handlers/frame-handler.js');
   await import('../../src/site-handlers/index.js');
 

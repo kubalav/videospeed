@@ -1,22 +1,27 @@
 /**
  * Content Bridge — ISOLATED world thin bridge for chrome.* API access.
  *
- * Runs at document_start. Communicates with inject.js (MAIN world) via
- * CustomEvents on document.documentElement.
+ * Runs at document_start and talks to inject.js (MAIN world) through
+ * CustomEvents on document.documentElement. The page can read every one of
+ * those events, so nothing is forwarded as stored: the bridge sends the
+ * projections built by runtime-settings.js and keeps the rest to itself.
+ * See docs/settings-trust-boundary.md.
  *
  * Settings handshake:
- *   1. Bridge starts the settings read and registers VSC_REQUEST_SETTINGS
+ *   1. Bridge starts the storage read and registers VSC_REQUEST_SETTINGS
  *   2. MAIN world fires VSC_REQUEST_SETTINGS at document_idle
- *   3. Bridge responds with VSC_SETTINGS_READY once its storage snapshot is ready
+ *   3. Bridge answers VSC_SETTINGS_READY with this document's runtime
+ *      settings, or { abort: true } when VSC is off here
  */
 
-import { isBlacklisted } from '../utils/blacklist.js';
-import { matchSiteRule } from '../utils/site-pattern.js';
+import { MESSAGE_TYPES, readCommand } from '../utils/messages.js';
+import {
+  normalizeRememberedSpeed,
+  preferenceChanges,
+  readPreference,
+  resolveRuntimeSettings,
+} from '../utils/runtime-settings.js';
 
-// Speed limits for page→bridge write validation.
-// Duplicated from constants.js (ISOLATED world can't import page modules).
-const SPEED_MIN = 0.07;
-const SPEED_MAX = 16;
 const POSITION_LIMIT = 100000;
 const MAX_SAVED_POSITIONS = 100;
 
@@ -28,10 +33,8 @@ async function saveControllerPosition(position) {
   const stored = await chrome.storage.sync.get({ controllerPositions: {} });
   const positions = { ...stored.controllerPositions };
 
-  if (position === null) {
-    delete positions[host];
-  } else {
-    delete positions[host];
+  delete positions[host];
+  if (position !== null) {
     positions[host] = { top: Math.round(position.top), left: Math.round(position.left) };
     // Stay well below the per-item sync quota by evicting the oldest entries.
     for (const key of Object.keys(positions)) {
@@ -47,8 +50,25 @@ async function saveControllerPosition(position) {
 const docEl = document.documentElement;
 let bridgeInitialized = false;
 
+function dispatch(type, detail) {
+  docEl.dispatchEvent(new CustomEvent(type, { detail }));
+}
+
 function dispatchAbort() {
-  docEl.dispatchEvent(new CustomEvent('VSC_SETTINGS_READY', { detail: { abort: true } }));
+  dispatch('VSC_SETTINGS_READY', { abort: true });
+}
+
+/** Sync storage as it stands after `changes`, given the state before them. */
+function applyChanges(stored, changes) {
+  const next = { ...stored };
+  for (const [key, { newValue }] of Object.entries(changes)) {
+    if (newValue === undefined) {
+      delete next[key];
+    } else {
+      next[key] = newValue;
+    }
+  }
+  return next;
 }
 
 function init() {
@@ -67,53 +87,63 @@ function init() {
       return;
     }
 
+    // Sync storage as of the latest change; null until the startup read lands,
+    // and for good if it fails. Changes that outrun the read wait in
+    // `earlyChanges`, which is dropped once the read has settled.
+    let stored = null;
+    let earlyChanges = [];
     let disabledForDocument = false;
     let bridgeActive = false;
 
     // Start the read without awaiting it. The request listener is installed in
-    // this same task, so MAIN cannot fire into the old listener-free window.
-    const settingsReady = chrome.storage.sync.get(null).catch((error) => {
-      console.error('[VSC] Initial settings load failed:', error);
-      return null;
-    });
+    // this same task, so MAIN cannot fire into a listener-free window.
+    const storageRead = chrome.storage.sync
+      .get(null)
+      .then(
+        (snapshot) => {
+          stored = earlyChanges.reduce(applyChanges, snapshot);
+        },
+        (error) => {
+          console.error('[VSC] Initial settings load failed:', error);
+        }
+      )
+      .finally(() => {
+        earlyChanges = null;
+      });
 
     docEl.addEventListener(
       'VSC_REQUEST_SETTINGS',
       async () => {
-        const settings = await settingsReady;
+        await storageRead;
+
+        // Resolved once, from the latest state. Site-rule edits after this
+        // point take effect on the next load. Both addresses come from this
+        // world's own Location, which the page cannot alter.
+        const settings =
+          stored && !disabledForDocument
+            ? resolveRuntimeSettings(stored, location.href, [...(location.ancestorOrigins ?? [])])
+            : null;
         if (!settings) {
           dispatchAbort();
           return;
         }
 
-        // Legacy blacklist is consulted only before migration creates siteRules.
-        const blacklisted = !settings.siteRules && isBlacklisted(settings.blacklist, location.href);
-        const siteRuleMatch = matchSiteRule(settings.siteRules, location.href);
-        const siteDisabled = siteRuleMatch && siteRuleMatch.enabled === false;
-        if (disabledForDocument || settings.enabled === false || blacklisted || siteDisabled) {
-          dispatchAbort();
-          return;
-        }
-
-        const publicSettings = { ...settings };
-        delete publicSettings.blacklist;
-        delete publicSettings.enabled;
         bridgeActive = true;
-        docEl.dispatchEvent(
-          new CustomEvent('VSC_SETTINGS_READY', {
-            detail: {
-              settings: publicSettings,
-              hostname: location.hostname.replace(/^www\./, ''),
-            },
-          })
-        );
+        dispatch('VSC_SETTINGS_READY', { settings });
       },
       { once: true }
     );
 
-    chrome.storage.onChanged.addListener((changes, namespace) => {
-      if (namespace !== 'sync') {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'sync') {
         return;
+      }
+
+      const before = stored;
+      if (stored) {
+        stored = applyChanges(stored, changes);
+      } else {
+        earlyChanges?.push(changes);
       }
 
       const enabledChange = changes.enabled;
@@ -123,56 +153,63 @@ function init() {
       }
       if (enabledChange?.newValue === false) {
         bridgeActive = false;
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: { type: 'VSC_TEARDOWN' } }));
+        dispatch('VSC_MESSAGE', { type: MESSAGE_TYPES.TEARDOWN });
         return;
       }
       if (!bridgeActive) {
         return;
       }
 
-      const relayChanges = { ...changes };
-      delete relayChanges.enabled;
-      delete relayChanges.blacklist;
-      if (Object.keys(relayChanges).length > 0) {
-        docEl.dispatchEvent(new CustomEvent('VSC_STORAGE_CHANGED', { detail: relayChanges }));
+      // The page hears about a change only if it alters a runtime preference.
+      const visibleChanges = preferenceChanges(before, stored);
+      // A speed chosen in another tab is relayed only while the user keeps syncing.
+      const relaySpeed = changes.lastSpeed && readPreference(stored, 'syncSpeedAcrossTabs');
+      const relayed = {
+        ...visibleChanges,
+        ...(relaySpeed && { lastSpeed: { newValue: changes.lastSpeed.newValue } }),
+      };
+      if (Object.keys(relayed).length > 0) {
+        dispatch('VSC_STORAGE_CHANGED', relayed);
       }
     });
 
+    // Popup commands are rebuilt from their known fields, never forwarded.
     chrome.runtime.onMessage.addListener((request) => {
-      if (bridgeActive) {
-        docEl.dispatchEvent(new CustomEvent('VSC_MESSAGE', { detail: request }));
+      const command = bridgeActive ? readCommand(request) : null;
+      if (command) {
+        dispatch('VSC_MESSAGE', command);
       }
     });
 
-    const handleWriteStorage = (e) => {
+    // What a page may ask storage to do: remember a speed (to restore it or to
+    // sync it to other tabs, as the user's own settings allow) and remember
+    // where its controller was dragged.
+    const handleWriteStorage = (event) => {
       try {
         if (!bridgeActive) {
           return;
         }
 
-        const data = e.detail;
-        if (!data || typeof data !== 'object') {
+        const detail = event.detail;
+        if (detail && 'controllerPosition' in detail) {
+          const position = detail.controllerPosition;
+          if (position === null || (isCoordinate(position?.top) && isCoordinate(position?.left))) {
+            saveControllerPosition(position).catch((error) => {
+              console.warn('[VSC] Could not save controller position:', error);
+            });
+          }
+        }
+
+        const keepsSpeed =
+          readPreference(stored, 'rememberSpeed') || readPreference(stored, 'syncSpeedAcrossTabs');
+        const lastSpeed = normalizeRememberedSpeed(detail?.lastSpeed);
+        if (!keepsSpeed || lastSpeed === null) {
           return;
         }
 
-        if ('controllerPosition' in data) {
-          const position = data.controllerPosition;
-          if (position === null || (isCoordinate(position?.top) && isCoordinate(position?.left))) {
-            saveControllerPosition(position).catch((error) => {
-              console.error('[VSC] Saving controller position failed:', error);
-            });
-          }
-        }
-
-        // Only lastSpeed and controllerPosition can cross from MAIN into extension storage.
-        if ('lastSpeed' in data) {
-          const speed = data.lastSpeed;
-          if (typeof speed === 'number' && Number.isFinite(speed)) {
-            chrome.storage.sync.set({
-              lastSpeed: Math.min(Math.max(speed, SPEED_MIN), SPEED_MAX),
-            });
-          }
-        }
+        chrome.storage.sync.set({ lastSpeed }).catch((error) => {
+          console.warn('[VSC] Could not remember speed:', error);
+        });
       } catch (err) {
         if (err.message?.includes('Extension context invalidated')) {
           docEl.removeEventListener('VSC_WRITE_STORAGE', handleWriteStorage);

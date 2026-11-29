@@ -15,6 +15,7 @@ class SiteHandlerManager {
       window.VSC.AppleHandler,
       window.VSC.DailymotionHandler,
       window.VSC.DennikNHandler,
+      window.VSC.InstagramHandler,
       window.VSC.FrameHandler,
     ];
   }

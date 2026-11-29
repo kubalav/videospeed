@@ -64,20 +64,12 @@ async function createLegacyWorld(init) {
   }
 
   const config = window.VSC.videoSpeedConfig;
-  // siteDefaultSpeed is sticky across load() calls (load only ever SETS it on
-  // a rule match, never clears it) — harmless in production where every page
-  // load is a fresh process, but the test singleton leaks it between
-  // scenarios and load() then nulls lastSpeed via the F5 branch.
-  config.settings.siteDefaultSpeed = null;
   await config.load();
-  // Replicate load()'s site-rule branch without depending on URL pattern
-  // matching in the jsdom environment. A rule seeds lastSpeed as initial
-  // authority (F5 fix — mirrors settings.js load()).
+  // In production the content bridge resolves a matching site rule to the
+  // initial lastSpeed (F5 fix — see resolveRuntimeSettings). Stand in for
+  // that here without depending on URL pattern matching in jsdom.
   if (init.siteRuleSpeed !== null && init.siteRuleSpeed !== undefined) {
-    config.settings.siteDefaultSpeed = init.siteRuleSpeed;
     config.settings.lastSpeed = init.siteRuleSpeed;
-  } else {
-    config.settings.siteDefaultSpeed = null;
   }
 
   const eventManager = new window.VSC.EventManager(config, null);
@@ -138,7 +130,18 @@ async function legacyStep(world, op) {
       world.eventManager.handleKeydown(ev);
       break;
     }
+    case 'seeking':
+      world.controller.handleSeekEvidence({
+        type: 'seeking',
+        target: world.video,
+        timeStamp: world.now,
+      });
+      break;
     case 'siteRate':
+      Object.defineProperty(world.video, 'seeking', {
+        configurable: true,
+        value: !!op.seeking,
+      });
       world.video.playbackRate = op.rate;
       world.eventManager.handleRateChange({
         composedPath: () => [world.video],
@@ -210,7 +213,7 @@ function createArbiterWorld(init) {
     stored: init.rememberedSpeed ?? 1.0,
     rememberEnabled: !!init.rememberEnabled,
     classifier: new IC({ rules }),
-    media: {},
+    media: { seeking: false },
     now: 100000,
     sinceFight: 0, // mirrors the legacy fightTimer's re-arm-on-fight behavior
   };
@@ -280,7 +283,11 @@ function arbStep(world, op) {
         timeStamp: world.now,
       });
       break;
+    case 'seeking':
+      world.classifier.observeSeek(world.media, world.now);
+      break;
     case 'siteRate': {
+      world.media.seeking = !!op.seeking;
       world.register = round2(op.rate); // the site wrote the register
       let verdict = world.classifier.classify({
         media: world.media,
@@ -795,6 +802,35 @@ describe('Bug ledger: deterministic regression pins for every known bug', () => 
     const pipeline = await runLegacyModules(init, ops);
     expect(pipeline).toMatchObject({ rate: 2.0, mem: 2.0 }); // production: fought
     expect(runArbiter(init, ops)).toMatchObject({ rate: 2.0, mem: 2.0 });
+  });
+
+  it('seek-before-rate reset to 1.0 is fought without corrupting storage', async () => {
+    const init = { rememberEnabled: true, rememberedSpeed: 2.1 };
+    const ops = [
+      { op: 'gestureClick' },
+      { op: 'gestureClick', pace: 'quick' },
+      { op: 'seeking', pace: 'quick' },
+      { op: 'siteRate', rate: 1.0, pace: 'quick' },
+    ];
+
+    const pipeline = await runLegacyModules(init, ops);
+    expect(pipeline).toMatchObject({ rate: 2.1, mem: 2.1, stored: 2.1 });
+    expect(runArbiter(init, ops)).toMatchObject({ rate: 2.1, mem: 2.1, stored: 2.1 });
+  });
+
+  it('rate-before-seeking-event reset uses live media state and preserves storage', async () => {
+    const init = { rememberEnabled: true, rememberedSpeed: 2.1 };
+    const ops = [
+      { op: 'gestureClick' },
+      { op: 'gestureClick', pace: 'quick' },
+      // Chromium sets media.seeking synchronously even when ratechange is
+      // dispatched before the queued seeking event.
+      { op: 'siteRate', rate: 1.0, seeking: true, pace: 'quick' },
+    ];
+
+    const pipeline = await runLegacyModules(init, ops);
+    expect(pipeline).toMatchObject({ rate: 2.1, mem: 2.1, stored: 2.1 });
+    expect(runArbiter(init, ops)).toMatchObject({ rate: 2.1, mem: 2.1, stored: 2.1 });
   });
 
   it('menu "Normal" (click sequence -> 1.0) is still adopted', async () => {
